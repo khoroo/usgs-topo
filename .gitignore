@@ -1,0 +1,7 @@
+*.tif
+*.png
+__pycache__/
+.venv/
+.ruff_cache/
+*.pb
+result
