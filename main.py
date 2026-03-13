@@ -1,385 +1,284 @@
 #!/usr/bin/env python3
-"""
-Download and process USGS topographic maps from the Internet Archive.
-"""
-
 import argparse
+import contextlib
 import lzma
 import os
 import random
 import shutil
 import sqlite3
 import tempfile
+from pathlib import Path
+from typing import Generator, Tuple, Optional, Union
 
 import internetarchive as ia
+from wand.image import Image
 
-try:
-    from wand.image import Image as WandImage
-    WAND_AVAILABLE = True
-except ImportError:
-    WAND_AVAILABLE = False
 
 DB_FILE = "topo_maps.db.xz"
+DB_TABLE = "identifiers"
+COL_IDENTIFIER = "identifier"
+COL_STATE = "state"
+
+DESKEW_THRESHOLD = 0.4
+TRIM_FUZZ_FACTOR = 0.2
+SHAVE_FACTOR = 0.15
+DEFAULT_RESOLUTION = "2560x1600"
+
+IA_SEARCH_QUERY = "identifier:usgs_drg_* format:TIFF collection:maps_usgs"
+PROGRESS_INTERVAL = 100
+XZ_COMPRESSION_PRESET = 9
 
 
-def log(msg, verbose):
-    if verbose:
-        print(f"[ACTION] {msg}")
-
-
-def parse_resolution(res_str):
-    parts = res_str.lower().split("x")
-    if len(parts) != 2:
-        raise ValueError(f"Invalid resolution format: {res_str}. Use WxH format.")
-    return int(parts[0]), int(parts[1])
-
-
-def process_tiff(input_path, output_path, resolution, rotate, scale, random_crop, verbose):
-    with WandImage(filename=input_path) as img:
-        log("Applying deskew and trim", verbose)
-        img.deskew(0.4 * img.quantum_range)
-        img.trim(fuzz=0.2 * img.quantum_range)
-        img.reset_coords()
-
-        if rotate:
-            log("Rotating 90 degrees clockwise", verbose)
-            img.rotate(90)
-
-        if scale and 0 < scale < 1:
-            log(f"Scaling by {scale}", verbose)
-            new_w = int(img.width * scale)
-            new_h = int(img.height * scale)
-            img.resize(new_w, new_h)
-
-        log("Shaving edges (15%)", verbose)
-        shave_x = int(img.width * 0.15)
-        shave_y = int(img.height * 0.15)
-        img.shave(shave_x, shave_y)
-
-        res_w, res_h = resolution
-        if random_crop:
-            max_x = max(0, img.width - res_w)
-            max_y = max(0, img.height - res_h)
-            crop_x = random.randint(0, max_x)
-            crop_y = random.randint(0, max_y)
-            log(f"Random crop at ({crop_x}, {crop_y})", verbose)
-            img.crop(left=crop_x, top=crop_y, width=res_w, height=res_h)
-        else:
-            log("Center crop", verbose)
-            img.crop(width=res_w, height=res_h, gravity="center")
-
-        img.save(filename=output_path)
-
-
-def get_db_connection():
-    script_dir = os.path.dirname(__file__)
-    candidates = [
-        os.path.join(script_dir, DB_FILE),
-        os.path.join(script_dir, "..", "share", "usgs-topo", DB_FILE),
-    ]
-    
-    db_path = None
-    for candidate in candidates:
-        if os.path.exists(candidate):
-            db_path = candidate
-            break
-    
-    if not db_path:
-        raise FileNotFoundError(f"Database not found. Searched: {candidates}")
-    
+@contextlib.contextmanager
+def db_cursor() -> Generator[sqlite3.Cursor, None, None]:
+    db_path = _find_db()
     with open(db_path, "rb") as f:
-        compressed = f.read()
-    db_bytes = lzma.decompress(compressed)
-    
+        db_bytes = lzma.decompress(f.read())
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
         tmp.write(db_bytes)
         tmp_path = tmp.name
-    
     conn = sqlite3.connect(tmp_path)
-    return conn, tmp_path
+    try:
+        yield conn.cursor()
+    finally:
+        conn.close()
+        os.remove(tmp_path)
 
 
-def select_identifier(state, identifier, verbose):
+def _find_db() -> Path:
+    script_dir = Path(__file__).parent
+    candidates = [
+        script_dir / DB_FILE,
+        script_dir / ".." / "share" / "usgs-topo" / DB_FILE,
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    raise FileNotFoundError(f"Database not found. Searched: {candidates}")
+
+
+def parse_resolution(s: str) -> Tuple[int, int]:
+    w, h = s.lower().split("x")
+    return int(w), int(h)
+
+
+def process_image(
+    input_path: Union[str, Path],
+    output_path: Union[str, Path],
+    resolution: Tuple[int, int],
+    rotate: bool = False,
+    scale: Optional[float] = None,
+    random_crop: bool = False,
+) -> None:
+    with Image(filename=str(input_path)) as img:
+        img.deskew(DESKEW_THRESHOLD * img.quantum_range)
+        img.trim(fuzz=TRIM_FUZZ_FACTOR * img.quantum_range)
+        img.reset_coords()
+
+        if rotate:
+            img.rotate(90)
+
+        if scale and 0 < scale < 1:
+            img.resize(int(img.width * scale), int(img.height * scale))
+
+        img.shave(int(img.width * SHAVE_FACTOR), int(img.height * SHAVE_FACTOR))
+
+        res_w, res_h = resolution
+        if random_crop:
+            crop_x = random.randint(0, max(0, img.width - res_w))
+            crop_y = random.randint(0, max(0, img.height - res_h))
+            img.crop(left=crop_x, top=crop_y, width=res_w, height=res_h)
+        else:
+            img.crop(width=res_w, height=res_h, gravity="center")
+
+        img.save(filename=str(output_path))
+
+
+def select_identifier(
+    state: Optional[str] = None,
+    identifier: Optional[str] = None,
+) -> Optional[str]:
     if identifier:
         return identifier
-
-    conn, tmp_path = get_db_connection()
-    cursor = conn.cursor()
-
-    if state:
-        cursor.execute(
-            "SELECT identifier FROM identifiers WHERE state = ?",
-            (state.lower(),),
-        )
-    else:
-        cursor.execute("SELECT identifier FROM identifiers")
-
-    results = cursor.fetchall()
-    conn.close()
-    os.remove(tmp_path)
-
-    if not results:
-        print(f"No identifiers found" + (f" for state '{state}'" if state else ""))
-        return None
-
-    selected = random.choice(results)[0]
-    log(f"Selected: {selected}", verbose)
-    return selected
+    with db_cursor() as cur:
+        if state:
+            cur.execute(
+                f"SELECT {COL_IDENTIFIER} FROM {DB_TABLE} WHERE {COL_STATE} = ?",
+                (state.lower(),),
+            )
+        else:
+            cur.execute(f"SELECT {COL_IDENTIFIER} FROM {DB_TABLE}")
+        results = [row[0] for row in cur.fetchall()]
+    return random.choice(results) if results else None
 
 
-def download_tiff(identifier, verbose):
-    log(f"Downloading {identifier}...", verbose)
-
+def download_tiff(identifier: str) -> Tuple[Optional[str], Optional[str]]:
     tmpdir = tempfile.mkdtemp()
     ia.download(identifier, glob_pattern="*.tif", destdir=tmpdir)
+    item_dir = Path(tmpdir) / identifier
+    for f in item_dir.iterdir():
+        if f.suffix.lower() in (".tif", ".tiff"):
+            return str(f), tmpdir
+    shutil.rmtree(tmpdir)
+    return None, None
 
-    item_dir = os.path.join(tmpdir, identifier)
-    tiff_path = None
-    for f in os.listdir(item_dir):
-        if f.lower().endswith((".tif", ".tiff")):
-            tiff_path = os.path.join(item_dir, f)
-            break
 
+def cmd_get(args: argparse.Namespace) -> int:
+    identifier = select_identifier(args.state, args.identifier)
+    if not identifier:
+        return 1
+    if args.dry_run:
+        print(identifier)
+        return 0
+
+    tiff_path, tmpdir = download_tiff(identifier)
     if not tiff_path:
-        print("Error: No TIFF file found in download")
-        shutil.rmtree(tmpdir)
-        return None, None
-
-    return tiff_path, tmpdir
-
-
-def cmd_get(args):
-    identifier = select_identifier(args.state, args.identifier, args.verbose)
-    if not identifier:
         return 1
 
-    if args.dry_run:
-        return 0
-
-    tiff_path, tmpdir = download_tiff(identifier, args.verbose)
-    if not tiff_path or not tmpdir:
-        return 1
-
-    try:
-        output = (
-            os.path.abspath(args.output)
-            if args.output
-            else os.path.join(os.getcwd(), f"{identifier}.tif")
-        )
-        shutil.move(tiff_path, output)
-        log(f"Saved to {output}", args.verbose)
-    finally:
-        shutil.rmtree(tmpdir)
+    output = Path(args.output).resolve() if args.output else Path.cwd() / f"{identifier}.tif"
+    shutil.move(tiff_path, output)
+    if args.verbose:
+        print(f"[ACTION] Saved to {output}")
+    shutil.rmtree(tmpdir)  # type: ignore[arg-type]
     return 0
 
 
-def cmd_wallpaper(args):
-    identifier = select_identifier(args.state, args.identifier, args.verbose)
+def cmd_wallpaper(args: argparse.Namespace) -> int:
+    identifier = select_identifier(args.state, args.identifier)
     if not identifier:
         return 1
-
     if args.dry_run:
+        print(identifier)
         return 0
 
-    tiff_path, tmpdir = download_tiff(identifier, args.verbose)
-    if not tiff_path or not tmpdir:
+    tiff_path, tmpdir = download_tiff(identifier)
+    if not tiff_path:
         return 1
 
-    try:
-        resolution = parse_resolution(args.resolution)
-        log(f"Processing with resolution {args.resolution}...", args.verbose)
+    output_dir = Path(args.output).resolve() if args.output else Path.cwd()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output = output_dir / f"{identifier}.png"
 
-        output_dir = os.path.abspath(args.output) if args.output else os.getcwd()
-        os.makedirs(output_dir, exist_ok=True)
-        output = os.path.join(output_dir, f"{identifier}.png")
-        process_tiff(
-            tiff_path,
-            output,
-            resolution,
-            args.rotate,
-            args.scale,
-            args.random_crop,
-            args.verbose,
-        )
-        log(f"Saved to {output}", args.verbose)
-    finally:
-        shutil.rmtree(tmpdir)
+    process_image(
+        tiff_path, str(output),
+        parse_resolution(args.resolution),
+        rotate=args.rotate,
+        scale=args.scale,
+        random_crop=args.random_crop,
+    )
+
+    if args.verbose:
+        print(f"[ACTION] Saved to {output}")
+    shutil.rmtree(tmpdir)  # type: ignore[arg-type]
     return 0
 
 
-def cmd_process(args):
-    if not WAND_AVAILABLE:
-        print("Error: Wand library required. Install with: pip install Wand")
-        return 1
-
-    if not os.path.exists(args.input):
+def cmd_process(args: argparse.Namespace) -> int:
+    if not Path(args.input).exists():
         print(f"Error: Input file not found: {args.input}")
         return 1
 
-    resolution = parse_resolution(args.resolution)
-    log(f"Processing with resolution {args.resolution}...", args.verbose)
-
-    output = os.path.abspath(args.output)
-    process_tiff(
-        args.input,
-        output,
-        resolution,
-        args.rotate,
-        args.scale,
-        args.random_crop,
-        args.verbose,
+    process_image(
+        args.input, args.output,
+        parse_resolution(args.resolution),
+        rotate=args.rotate,
+        scale=args.scale,
+        random_crop=args.random_crop,
     )
-    log(f"Saved to {output}", args.verbose)
+
+    if args.verbose:
+        print(f"[ACTION] Saved to {args.output}")
     return 0
 
 
-def cmd_fetch(args):
-    print("Fetching identifiers from Internet Archive...", file=__import__("sys").stderr)
-    
+def cmd_fetch(_args: argparse.Namespace) -> int:
+    import sys
+    print("Fetching identifiers from Internet Archive...", file=sys.stderr)
+
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
         db_path = tmp.name
-    
+
     conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS identifiers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            identifier TEXT NOT NULL,
-            state TEXT NOT NULL
-        )
-    """)
-    
-    session = ia.session.ArchiveSession()
-    search = ia.search.Search(
-        session, "identifier:usgs_drg_* format:TIFF collection:maps_usgs"
+    cur = conn.cursor()
+    cur.execute(
+        f"CREATE TABLE {DB_TABLE} (id INTEGER PRIMARY KEY, {COL_IDENTIFIER} TEXT, {COL_STATE} TEXT)"
     )
-    
+
+    session = ia.session.ArchiveSession()  # type: ignore[attr-defined]
+    search = ia.search.Search(session, IA_SEARCH_QUERY)  # type: ignore[attr-defined]
+
     count = 0
     for result in search:
-        identifier = result["identifier"]
-        parts = identifier.split("_")
+        parts = result[COL_IDENTIFIER].split("_")
         state = parts[2] if len(parts) >= 3 else ""
-        cursor.execute(
-            "INSERT INTO identifiers (identifier, state) VALUES (?, ?)",
-            (identifier, state),
+        cur.execute(
+            f"INSERT INTO {DB_TABLE} ({COL_IDENTIFIER}, {COL_STATE}) VALUES (?, ?)",
+            (result[COL_IDENTIFIER], state),
         )
         count += 1
-        if count % 100 == 0:
-            print(f"  Found {count} identifiers...", file=__import__("sys").stderr)
-    
+        if count % PROGRESS_INTERVAL == 0:
+            print(f"  Found {count} identifiers...", file=sys.stderr)
+
     conn.commit()
     conn.close()
-    
-    print(f"Total: {count} identifiers", file=__import__("sys").stderr)
-    
-    output_dir = os.path.dirname(__file__) or "."
-    db_output = os.path.join(output_dir, "topo_maps.db")
-    xz_output = os.path.join(output_dir, "topo_maps.db.xz")
-    
+
+    db_output = Path(__file__).parent / "topo_maps.db"
+    xz_output = Path(__file__).parent / "topo_maps.db.xz"
+
     shutil.move(db_path, db_output)
-    print(f"Database saved to {db_output}", file=__import__("sys").stderr)
-    
+    print(f"Database saved to {db_output}", file=sys.stderr)
+
     with open(db_output, "rb") as f:
-        db_data = f.read()
-    
-    compressed = lzma.compress(db_data, preset=9)
+        compressed = lzma.compress(f.read(), preset=XZ_COMPRESSION_PRESET)
     with open(xz_output, "wb") as f:
         f.write(compressed)
-    
+
     os.remove(db_output)
-    print(f"Compressed to {xz_output}", file=__import__("sys").stderr)
+    print(f"Compressed to {xz_output}", file=sys.stderr)
     return 0
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Download and process USGS topo maps from Internet Archive"
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+def add_common_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("-s", "--state", help="Filter by state code")
+    parser.add_argument("-i", "--identifier", help="Specific identifier")
+    parser.add_argument("--dry-run", action="store_true", help="Print identifier only")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Show actions")
 
-    get_parser = subparsers.add_parser("get", help="Download raw TIFF")
-    get_parser.add_argument(
-        "output",
-        nargs="?",
-        default=None,
-        help="Output file path (default: {identifier}.tif)",
-    )
-    get_parser.add_argument(
-        "-s", "--state", help="Filter by state code (e.g., ca, ak, hi)"
-    )
-    get_parser.add_argument(
-        "-i", "--identifier", help="Specific identifier to download"
-    )
-    get_parser.add_argument(
-        "--dry-run", action="store_true", help="Print identifier without downloading"
-    )
-    get_parser.add_argument("-v", "--verbose", action="store_true", help="Show actions")
-    get_parser.set_defaults(func=cmd_get)
 
-    wallpaper_parser = subparsers.add_parser(
-        "wallpaper", help="Download and process as wallpaper PNG"
-    )
-    wallpaper_parser.add_argument(
-        "output",
-        nargs="?",
-        default=None,
-        help="Output directory path (default: current directory)",
-    )
-    wallpaper_parser.add_argument(
-        "-s", "--state", help="Filter by state code (e.g., ca, ak, hi)"
-    )
-    wallpaper_parser.add_argument(
-        "-i", "--identifier", help="Specific identifier to download"
-    )
-    wallpaper_parser.add_argument(
-        "--resolution",
-        default="2560x1600",
-        help="Target resolution (default: 2560x1600)",
-    )
-    wallpaper_parser.add_argument(
-        "--rotate", action="store_true", help="Rotate 90 degrees clockwise"
-    )
-    wallpaper_parser.add_argument(
-        "--scale", type=float, default=None, help="Scale factor (e.g., 0.5 for 50%%)"
-    )
-    wallpaper_parser.add_argument(
-        "--random-crop", action="store_true", help="Use random crop position"
-    )
-    wallpaper_parser.add_argument(
-        "--dry-run", action="store_true", help="Print identifier without downloading"
-    )
-    wallpaper_parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Show actions"
-    )
-    wallpaper_parser.set_defaults(func=cmd_wallpaper)
+def add_process_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--resolution", default=DEFAULT_RESOLUTION, help="Target resolution")
+    parser.add_argument("--rotate", action="store_true", help="Rotate 90 degrees clockwise")
+    parser.add_argument("--scale", type=float, help="Scale factor")
+    parser.add_argument("--random-crop", action="store_true", help="Random crop position")
 
-    fetch_parser = subparsers.add_parser("fetch", help="Regenerate identifier database")
-    fetch_parser.set_defaults(func=cmd_fetch)
 
-    process_parser = subparsers.add_parser("process", help="Process existing TIFF file")
-    process_parser.add_argument("input", help="Input TIFF file")
-    process_parser.add_argument("output", help="Output PNG file")
-    process_parser.add_argument(
-        "--resolution",
-        default="2560x1600",
-        help="Target resolution (default: 2560x1600)",
-    )
-    process_parser.add_argument(
-        "--rotate", action="store_true", help="Rotate 90 degrees clockwise"
-    )
-    process_parser.add_argument(
-        "--scale", type=float, default=None, help="Scale factor (e.g., 0.5 for 50%%)"
-    )
-    process_parser.add_argument(
-        "--random-crop", action="store_true", help="Use random crop position"
-    )
-    process_parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Show actions"
-    )
-    process_parser.set_defaults(func=cmd_process)
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Download USGS topo maps from Internet Archive")
+    subs = parser.add_subparsers(dest="cmd", required=True)
+
+    get = subs.add_parser("get", help="Download raw TIFF")
+    get.add_argument("output", nargs="?", help="Output file path")
+    add_common_flags(get)
+    get.set_defaults(fn=cmd_get)
+
+    wall = subs.add_parser("wallpaper", help="Download and process as wallpaper")
+    wall.add_argument("output", nargs="?", help="Output directory")
+    add_common_flags(wall)
+    add_process_flags(wall)
+    wall.set_defaults(fn=cmd_wallpaper)
+
+    proc = subs.add_parser("process", help="Process existing TIFF")
+    proc.add_argument("input", help="Input TIFF")
+    proc.add_argument("output", help="Output PNG")
+    add_process_flags(proc)
+    proc.add_argument("-v", "--verbose", action="store_true", help="Show actions")
+    proc.set_defaults(fn=cmd_process)
+
+    fetch = subs.add_parser("fetch", help="Regenerate identifier database")
+    fetch.set_defaults(fn=cmd_fetch)
 
     args = parser.parse_args()
-    return args.func(args)
+    return args.fn(args)
 
 
 if __name__ == "__main__":
