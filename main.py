@@ -112,14 +112,32 @@ def select_identifier(
     return random.choice(results) if results else None
 
 
+MAX_RETRIES = 5
+RETRY_DELAY = 2
+
+
 def download_tiff(identifier: str) -> Tuple[Optional[str], Optional[str]]:
-    tmpdir = tempfile.mkdtemp()
-    ia.download(identifier, glob_pattern="*.tif", destdir=tmpdir)
-    item_dir = Path(tmpdir) / identifier
-    for f in item_dir.iterdir():
-        if f.suffix.lower() in (".tif", ".tiff"):
-            return str(f), tmpdir
-    shutil.rmtree(tmpdir)
+    for attempt in range(MAX_RETRIES):
+        try:
+            tmpdir = tempfile.mkdtemp()
+            ia.download(
+                identifier,
+                glob_pattern="*.tif",
+                destdir=tmpdir,
+                retries=MAX_RETRIES,
+            )
+            item_dir = Path(tmpdir) / identifier
+            for f in item_dir.iterdir():
+                if f.suffix.lower() in (".tif", ".tiff"):
+                    return str(f), tmpdir
+            shutil.rmtree(tmpdir)
+            return None, None
+        except Exception:
+            if attempt < MAX_RETRIES - 1:
+                import time
+                time.sleep(RETRY_DELAY ** attempt)
+                continue
+            raise
     return None, None
 
 
